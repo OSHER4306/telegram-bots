@@ -8,8 +8,11 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
+import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -165,12 +168,50 @@ class Api:
             data=json.dumps(params).encode(),
             headers={"Content-Type": "application/json"},
         )
-        try:
-            with urllib.request.urlopen(req, timeout=70) as r:
-                return json.loads(r.read()).get("result")
-        except Exception as e:  # a failed send must never stop the bot
-            print("api error", method, e)
-            return None
+        for attempt in (0, 1):
+            try:
+                with urllib.request.urlopen(req, timeout=70) as r:
+                    return json.loads(r.read()).get("result")
+            except urllib.error.HTTPError as e:
+                if e.code == 429 and attempt == 0:  # Telegram asks us to slow down: wait as long as it says, then retry once
+                    try:
+                        wait = json.loads(e.read()).get("parameters", {}).get("retry_after", 3)
+                    except Exception:
+                        wait = 3
+                    time.sleep(min(int(wait), 30))
+                    continue
+                print("api error", method, e)
+                return None
+            except Exception as e:  # a failed send must never stop the bot
+                print("api error", method, e)
+                return None
+
+
+class Sender:
+    """Sends private replies in the background so a flood of /start presses does not block the bot.
+
+    Each chat always goes to the same single worker, so one user's messages keep their order,
+    and all workers share one rate limit that stays under Telegram's ~30 messages a second."""
+
+    def __init__(self, api, workers=16, per_second=25):
+        self.api, self.gap = api, 1.0 / per_second
+        self.pools = [ThreadPoolExecutor(max_workers=1) for _ in range(workers)]
+        self.lock, self.next_at = threading.Lock(), 0.0
+
+    def _wait_turn(self):
+        with self.lock:
+            now = time.time()
+            at = max(now, self.next_at)
+            self.next_at = at + self.gap
+        if at > now:
+            time.sleep(at - now)
+
+    def _send(self, params):
+        self._wait_turn()
+        self.api.call("sendMessage", **params)
+
+    def submit(self, chat, params):
+        self.pools[abs(int(chat)) % len(self.pools)].submit(self._send, params)
 
 
 def esc(s):
@@ -200,6 +241,7 @@ class Bot(RaidMixin):
             row = self.one("SELECT v FROM meta WHERE k='owner'")
             self.owner = int(row["v"]) if row else 0
         self.pending, self.last_flush = [], self.now()
+        self.sender = None  # set in production: background sending for private chats
         me = api.call("getMe") or {}
         self.username = me.get("username", "bot")
 
@@ -223,7 +265,10 @@ class Bot(RaidMixin):
         p = dict(chat_id=chat, text=text, parse_mode="HTML", disable_web_page_preview=True)
         if kb:
             p["reply_markup"] = {"inline_keyboard": kb}
-        return self.api.call("sendMessage", **p)
+        if self.sender and isinstance(chat, int) and chat > 0 and chat != self.owner:
+            self.sender.submit(chat, p)  # private reply to a user: queue it, never block the bot
+            return {}
+        return self.api.call("sendMessage", **p)  # the owner, groups and channels: send right away
 
     def link(self, payload, group=False):
         return f"https://t.me/{self.username}?{'startgroup' if group else 'start'}={payload}"
@@ -939,8 +984,11 @@ class Bot(RaidMixin):
             if updates is None:
                 time.sleep(3)
                 continue
+            # the owner's own messages go first, so his commands answer even while thousands of users pour in
+            is_owner = lambda u: ((u.get("message") or u.get("callback_query") or {}).get("from") or {}).get("id") == self.owner
+            updates = sorted(updates, key=lambda u: not is_owner(u))
             for upd in updates:
-                offset = upd["update_id"] + 1
+                offset = max(offset, upd["update_id"] + 1)
                 try:
                     self.handle(upd)
                 except Exception as e:  # one bad update must not stop the bot
@@ -951,4 +999,7 @@ if __name__ == "__main__":
     token = os.environ.get("BOT_TOKEN")
     if not token:
         raise SystemExit("Set BOT_TOKEN (from BotFather) and OWNER_ID (your Telegram user id).")
-    Bot(Api(token), os.environ.get("DB_PATH", str(HERE / "derby.db")), os.environ.get("OWNER_ID", 0)).run()
+    api = Api(token)
+    bot = Bot(api, os.environ.get("DB_PATH", str(HERE / "derby.db")), os.environ.get("OWNER_ID", 0))
+    bot.sender = Sender(api)
+    bot.run()
