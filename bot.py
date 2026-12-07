@@ -76,6 +76,8 @@ T = {
         "match_added": "משחק {id} נוסף ונשלח ל-{n} קבוצות.",
         "result_done": "תוצאה נרשמה ונשלחה ל-{n} קבוצות.",
         "stats": "משתמשים: {u}\nקבוצות: {g}\nדרבים פעילים: {c}\nניחושים: {p}",
+        "users_public": "👥 <b>{u}</b> אוהדים כבר במלחמת האוהדים של Derby.",
+        "users_owner": "👥 <b>משתמשים בבוט: {u}</b>\n⚽ בחרו קבוצה: {club}\n🚪 לחצו start בלבד: {bare}\n🆕 הצטרפו ב-24 השעות האחרונות: {day}",
     },
     "en": {
         "pick_region": "Which league is your club in?",
@@ -129,6 +131,8 @@ T = {
         "match_added": "Match {id} added and sent to {n} groups.",
         "result_done": "Result saved and sent to {n} groups.",
         "stats": "Users: {u}\nGroups: {g}\nActive derbies: {c}\nPredictions: {p}",
+        "users_public": "👥 <b>{u}</b> fans are already in the Derby fan war.",
+        "users_owner": "👥 <b>Bot users: {u}</b>\n⚽ Picked a club: {club}\n🚪 Only pressed start: {bare}\n🆕 Joined in the last 24 hours: {day}",
     },
 }
 
@@ -478,6 +482,8 @@ class Bot(RaidMixin):
                 f"{i}. {esc(r['name'])} {CLUBS[r['club']]['emoji'] if r['club'] in CLUBS else ''} <b>{r['n']}</b>"
                 for i, r in enumerate(rows, 1)]
             return self.send(chat["id"], "\n".join(lines))
+        if cmd in ("users", "fans"):
+            return self.cmd_users(chat, frm)
         if cmd in ("addmatch", "result", "stats", "log", "notify", "report"):
             lang = self.user(frm)["lang"]
             if frm["id"] != self.owner:
@@ -786,6 +792,19 @@ class Bot(RaidMixin):
             return
         self.q("INSERT OR REPLACE INTO meta VALUES('report_day',?)", day)
         self.send(self.owner, self.report_text(self.owner_lang(), 86400))
+
+    def cmd_users(self, chat, frm):
+        """/users: how many users the bot has. Everyone sees the total; the owner (in private) also sees the breakdown."""
+        g = None if chat["type"] == "private" else self.one("SELECT * FROM groups WHERE id=?", chat["id"])
+        lang = g["lang"] if g else self.user(frm)["lang"]
+        c = lambda sql, *a: self.one(sql, *a)["c"]
+        total = c("SELECT COUNT(*) c FROM users")
+        if chat["type"] == "private" and frm["id"] == self.owner:
+            club = c("SELECT COUNT(*) c FROM users WHERE club IS NOT NULL")
+            day = c("SELECT COUNT(*) c FROM users WHERE joined>=?", int(self.now()) - 86400)
+            return self.send(chat["id"], self.t(lang, "users_owner", u=f"{total:,}", club=f"{club:,}",
+                                                bare=f"{total - club:,}", day=f"{day:,}"))
+        return self.send(chat["id"], self.t(lang, "users_public", u=f"{total:,}"))
 
     def cmd_stats(self, chat_id, args, lang):
         c = lambda sql: self.one(sql)["c"]
