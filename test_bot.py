@@ -514,3 +514,25 @@ msg(priv(912), user(912), "/glow 999:" + "B" * 40)
 assert bot.one("SELECT v FROM meta WHERE k='glow_token'")["v"].startswith("123456789:")
 import test_glow  # noqa: E402,F401  (runs the Glow suite)
 print("ALL TESTS PASSED")
+
+# background sender: user replies are queued in order per chat, the owner is answered at once
+import time as _t
+class _SlowApi:
+    def __init__(s): s.calls = []
+    def call(s, m, **p):
+        if m == "sendMessage":
+            s.calls.append((p["chat_id"], p["text"]))
+        return {"username": "x"} if m == "getMe" else {"message_id": 1}
+_api = _SlowApi()
+_b = B.Bot(_api, ":memory:", owner_id=777)
+_b.sender = B.Sender(_api, workers=4, per_second=1000)
+for i in range(30):
+    _b.send(5000 + i % 3, f"m{i}")
+_b.send(777, "owner")
+assert (777, "owner") in _api.calls  # sent synchronously
+_t.sleep(0.5)
+for c in (5000, 5001, 5002):
+    got = [t for ch, t in _api.calls if ch == c]
+    assert got == sorted(got, key=lambda x: int(x[1:])) and len(got) == 10, got
+assert _b.send(-100, "group") == {"message_id": 1}  # groups still send right away
+print("SENDER TESTS PASSED")
